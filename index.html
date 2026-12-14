@@ -1402,10 +1402,21 @@
                     <span class="flex items-center gap-2"><span>🔍</span> ค้นหาด่วน: พิมพ์หัวเรื่อง หมวดหมู่ หรือประเภทแฟ้มได้เลยครับ</span>
                     <span id="searchStatusIndicator" class="text-xs font-semibold text-gray-400 hidden">กำลังค้นหา...</span>
                 </label>
-                <div class="relative w-full">
-                    <input type="text" id="searchInput" placeholder="ตัวอย่างเช่น: สวัสดิการ, ประกาศ, นโยบาย, คู่มือการใช้อีเมล..." oninput="debounceSearchContent()" onkeydown="if(event.key==='Enter'){ clearTimeout(_searchContentDebounceTimer); searchContent(); }"
-                           class="w-full p-4 sm:p-5 pr-12 sm:pr-14 border border-gray-250 rounded-2xl text-lg sm:text-2xl outline-none focus:border-blue-600 focus:ring-4 focus:ring-blue-100 shadow-sm bg-gray-50 focus:bg-white transition-all">
-                    <button type="button" id="mainSearchClearBtn" onclick="clearMainSearch()" class="absolute inset-y-0 right-0 pr-4 flex items-center text-gray-400 hover:text-gray-650 hidden text-xl font-black cursor-pointer transition-colors" title="ล้างคำค้นหา">✕</button>
+                <div id="mainSearchContainer" class="relative w-full">
+                    <div class="relative w-full">
+                        <input type="text" id="searchInput" autocomplete="off"
+                               role="combobox" aria-expanded="false" aria-controls="mainSearchDropdown" aria-autocomplete="list"
+                               placeholder="ตัวอย่างเช่น: สวัสดิการ, ประกาศ, นโยบาย, คู่มือการใช้อีเมล..."
+                               oninput="debounceSearchContent()"
+                               onfocus="onMainSearchFocus()"
+                               onkeydown="handleMainSearchKeydown(event)"
+                               class="w-full p-4 sm:p-5 pr-12 sm:pr-14 border border-gray-250 rounded-2xl text-lg sm:text-2xl outline-none focus:border-blue-600 focus:ring-4 focus:ring-blue-100 shadow-sm bg-gray-50 focus:bg-white transition-all">
+                        <button type="button" id="mainSearchClearBtn" onclick="clearMainSearch()" class="absolute inset-y-0 right-0 pr-4 flex items-center text-gray-400 hover:text-gray-650 hidden text-xl font-black cursor-pointer transition-colors" title="ล้างคำค้นหา">✕</button>
+                    </div>
+                    <!-- Dropdown รายชื่อผลลัพธ์การค้นหาด่วน -->
+                    <div id="mainSearchDropdown" role="listbox"
+                         class="hidden absolute left-0 right-0 top-full mt-2 z-50 bg-white rounded-2xl shadow-2xl border border-blue-100 overflow-hidden">
+                    </div>
                 </div>
             </div>
 
@@ -6872,7 +6883,11 @@
                 if (docTab) docTab.className = inactiveClass;
             }
             
-            document.getElementById('searchInput').value = "";
+            var searchInputEl = document.getElementById('searchInput');
+            if (searchInputEl) searchInputEl.value = "";
+            var clearBtnEl = document.getElementById('mainSearchClearBtn');
+            if (clearBtnEl) clearBtnEl.classList.add('hidden');
+            if (typeof hideMainSearchDropdown === 'function') hideMainSearchDropdown();
             navigateToLevel('folders');
         }
 
@@ -8818,6 +8833,287 @@ function openAudienceFolder(aud) {
         }
 
         var _searchContentDebounceTimer = null;
+        var _mainSearchDropdownItems = [];
+        var _mainSearchActiveIndex = -1;
+        var _mainSearchMaxDropdownItems = 10;
+
+        function escapeSearchRegex(str) {
+            return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        }
+
+        function highlightSearchMatch(text, terms) {
+            var raw = String(text || '');
+            if (!terms || terms.length === 0) return escapeHtml(raw);
+            var validTerms = [];
+            for (var i = 0; i < terms.length; i++) {
+                if (terms[i] && terms[i].length > 0) validTerms.push(escapeSearchRegex(terms[i]));
+            }
+            if (validTerms.length === 0) return escapeHtml(raw);
+            validTerms.sort(function(a, b) { return b.length - a.length; });
+            var regex = new RegExp('(' + validTerms.join('|') + ')', 'gi');
+            var result = '';
+            var lastIndex = 0;
+            var match;
+            while ((match = regex.exec(raw)) !== null) {
+                if (match.index > lastIndex) {
+                    result += escapeHtml(raw.slice(lastIndex, match.index));
+                }
+                result += '<mark class="bg-yellow-200/80 text-blue-950 rounded px-0.5 font-extrabold">' + escapeHtml(match[0]) + '</mark>';
+                lastIndex = regex.lastIndex;
+                if (match[0].length === 0) {
+                    regex.lastIndex++;
+                }
+            }
+            if (lastIndex < raw.length) {
+                result += escapeHtml(raw.slice(lastIndex));
+            }
+            return result;
+        }
+
+        function getMainSearchMatches(rawKeyword, includeAllSubTabs) {
+            var keyword = String(rawKeyword || '').toLowerCase().trim();
+            if (keyword.length === 0) return [];
+
+            var visibleData = getUserVisibleKnowledgeData();
+            var searchTerms = keyword.split(/\s+/).filter(Boolean);
+            var filtered = [];
+
+            for (var i = 0; i < visibleData.length; i++) {
+                var item = visibleData[i];
+                if (!item) continue;
+                if (!includeAllSubTabs && item.groupType !== currentKnowledgeSubTab) continue;
+
+                var itemFolder = (item.mainFolder && typeof item.mainFolder === 'string' && item.mainFolder.trim() !== "") ? item.mainFolder.trim() : "ขั้นตอนการทำงาน";
+                var titleStr = String(item.title || "").toLowerCase();
+                var catStr = String(item.category || "").toLowerCase();
+                var folderStr = String(itemFolder).toLowerCase();
+                var uploaderStr = String(item.uploadedBy || "").toLowerCase();
+
+                var match = false;
+                if (searchTerms.length > 1) {
+                    match = searchTerms.every(function(term) {
+                        return titleStr.indexOf(term) !== -1 || catStr.indexOf(term) !== -1 || folderStr.indexOf(term) !== -1 || uploaderStr.indexOf(term) !== -1;
+                    });
+                } else {
+                    match = titleStr.indexOf(keyword) !== -1 || catStr.indexOf(keyword) !== -1 || folderStr.indexOf(keyword) !== -1 || uploaderStr.indexOf(keyword) !== -1;
+                }
+
+                if (match) {
+                    if (currentUser && currentUser.canEdit) {
+                        filtered.push(item);
+                    } else if (item.status !== 'ปิดใช้งาน') {
+                        filtered.push(item);
+                    }
+                }
+            }
+
+            // จัดลำดับให้ชื่อเรื่องที่ตรงคำค้นขึ้นก่อน ตามด้วยปักหมุด ลำดับแสดงผล และล่าสุด
+            filtered.sort(function(a, b) {
+                var titleA = String(a.title || "").toLowerCase();
+                var titleB = String(b.title || "").toLowerCase();
+                var scoreA = titleA.indexOf(keyword) === 0 ? 3 : (titleA.indexOf(keyword) !== -1 ? 2 : 1);
+                var scoreB = titleB.indexOf(keyword) === 0 ? 3 : (titleB.indexOf(keyword) !== -1 ? 2 : 1);
+                if (scoreB !== scoreA) return scoreB - scoreA;
+
+                var pinA = (a.isPinned === true || a.isPinned === "true" || a.isPinned === "TRUE" || a.isPinned === 1 || a.isPinned === "1");
+                var pinB = (b.isPinned === true || b.isPinned === "true" || b.isPinned === "TRUE" || b.isPinned === 1 || b.isPinned === "1");
+                if (pinA && !pinB) return -1;
+                if (!pinA && pinB) return 1;
+
+                var ordA = (a.displayOrder !== undefined && a.displayOrder !== null && a.displayOrder !== "" && !isNaN(parseInt(a.displayOrder, 10))) ? parseInt(a.displayOrder, 10) : 999;
+                var ordB = (b.displayOrder !== undefined && b.displayOrder !== null && b.displayOrder !== "" && !isNaN(parseInt(b.displayOrder, 10))) ? parseInt(b.displayOrder, 10) : 999;
+                if (ordA !== 999 || ordB !== 999) {
+                    if (ordA !== ordB) return ordA - ordB;
+                }
+
+                var dateA = parseKnowledgeDate(a.timestamp);
+                var dateB = parseKnowledgeDate(b.timestamp);
+                if (dateB !== dateA) return dateB - dateA;
+                return String(a.title || "").localeCompare(String(b.title || ""), 'th');
+            });
+
+            return filtered;
+        }
+
+        function hideMainSearchDropdown() {
+            var dropdown = document.getElementById('mainSearchDropdown');
+            var inputEl = document.getElementById('searchInput');
+            if (dropdown) dropdown.classList.add('hidden');
+            if (inputEl) inputEl.setAttribute('aria-expanded', 'false');
+            _mainSearchActiveIndex = -1;
+        }
+
+        function renderMainSearchDropdown(rawKeyword) {
+            var dropdown = document.getElementById('mainSearchDropdown');
+            var inputEl = document.getElementById('searchInput');
+            if (!dropdown) return;
+
+            var keyword = String(rawKeyword || '').trim();
+            if (keyword.length === 0) {
+                _mainSearchDropdownItems = [];
+                hideMainSearchDropdown();
+                return;
+            }
+
+            var allMatches = getMainSearchMatches(keyword, true);
+            var terms = keyword.split(/\s+/).filter(Boolean);
+            _mainSearchDropdownItems = allMatches.slice(0, _mainSearchMaxDropdownItems);
+            _mainSearchActiveIndex = -1;
+
+            if (allMatches.length === 0) {
+                dropdown.innerHTML =
+                    '<div class="p-5 text-center">' +
+                        '<div class="text-2xl mb-1">🔍</div>' +
+                        '<p class="text-sm font-bold text-gray-700">ไม่พบรายชื่อที่ตรงกับ "' + escapeHtml(keyword) + '"</p>' +
+                        '<p class="text-xs text-gray-400 mt-0.5">ลองค้นหาด้วยคำสั้นๆ เช่น สวัสดิการ, ประกาศ หรือชื่อหมวดหมู่</p>' +
+                        '<button type="button" onclick="clearMainSearch()" class="mt-3 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-extrabold px-3.5 py-1.5 rounded-xl transition-colors cursor-pointer">ล้างคำค้นหา</button>' +
+                    '</div>';
+                dropdown.classList.remove('hidden');
+                if (inputEl) inputEl.setAttribute('aria-expanded', 'true');
+                return;
+            }
+
+            var html = [];
+            html.push(
+                '<div class="px-4 py-2.5 bg-blue-50/80 border-b border-blue-100 flex items-center justify-between gap-2 text-xs font-bold text-blue-900">' +
+                    '<span>🔍 พบ ' + allMatches.length + ' รายการที่ตรงกัน</span>' +
+                    '<span class="text-blue-600/80 font-semibold hidden sm:inline">คลิกเลือกเพื่อเปิดอ่านทันที</span>' +
+                '</div>'
+            );
+
+            html.push('<div id="mainSearchDropdownList" class="max-h-80 sm:max-h-96 overflow-y-auto overscroll-contain divide-y divide-gray-100">');
+            for (var i = 0; i < _mainSearchDropdownItems.length; i++) {
+                var item = _mainSearchDropdownItems[i];
+                var icon = item.type === 'pdf' ? '📄' : (item.type === 'video' ? '🎥' : '🖼️');
+                var fileTypeLabel = item.type === 'pdf' ? 'ไฟล์ PDF' : (item.type === 'video' ? 'วิดีโอ' : 'รูปภาพ');
+                var itemFolder = (item.mainFolder && typeof item.mainFolder === 'string' && item.mainFolder.trim() !== "") ? item.mainFolder.trim() : "ขั้นตอนการทำงาน";
+                var folderIcon = (typeof getMainFolderIcon === 'function') ? getMainFolderIcon(itemFolder) : '📂';
+                var isPinnedItem = (item.isPinned === true || item.isPinned === "true" || item.isPinned === "TRUE" || item.isPinned === 1 || item.isPinned === "1");
+                var pinBadge = isPinnedItem ? '<span class="text-indigo-600 font-black mr-1" title="ปักหมุด">📌</span>' : '';
+                var statusBadge = (item.status === 'ปิดใช้งาน') ? '<span class="bg-red-500 text-white px-1.5 py-0.5 rounded text-[10px] font-bold mr-1.5">ปิดใช้งาน</span>' : '';
+                var typeBadgeClass = item.type === 'video'
+                    ? 'bg-purple-50 text-purple-700 border-purple-200'
+                    : (item.type === 'pdf' ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200');
+
+                html.push(
+                    '<button type="button" role="option" aria-selected="false" data-search-idx="' + i + '" ' +
+                            'onclick="selectMainSearchItem(' + i + ')" ' +
+                            'onmouseenter="updateMainSearchActiveOption(' + i + ')" ' +
+                            'class="main-search-option w-full text-left px-4 py-3 hover:bg-blue-50/90 focus:bg-blue-50/90 transition-colors flex items-center gap-3 cursor-pointer group">' +
+                        '<span class="text-2xl w-10 h-10 rounded-xl bg-gray-50 group-hover:bg-white border border-gray-200 flex items-center justify-center shrink-0 shadow-2xs">' + icon + '</span>' +
+                        '<div class="flex-1 min-w-0">' +
+                            '<div class="text-sm sm:text-base font-bold text-blue-950 truncate">' +
+                                statusBadge + pinBadge + highlightSearchMatch(item.title || 'ไม่มีชื่อเรื่อง', terms) +
+                            '</div>' +
+                            '<div class="flex items-center gap-1.5 flex-wrap mt-1 text-[11px] sm:text-xs">' +
+                                '<span class="px-2 py-0.5 rounded-md font-bold border ' + typeBadgeClass + '">' + fileTypeLabel + '</span>' +
+                                '<span class="bg-indigo-50 text-indigo-800 px-2 py-0.5 rounded-md font-semibold border border-indigo-100 truncate max-w-[160px]">' + folderIcon + ' ' + highlightSearchMatch(itemFolder, terms) + '</span>' +
+                                '<span class="bg-gray-100 text-gray-700 px-2 py-0.5 rounded-md font-semibold truncate max-w-[160px]">' + highlightSearchMatch(item.category || 'ทั่วไป', terms) + '</span>' +
+                            '</div>' +
+                        '</div>' +
+                        '<span class="text-xs font-extrabold text-blue-600 opacity-70 group-hover:opacity-100 shrink-0 hidden sm:inline-flex items-center gap-1 bg-blue-50 group-hover:bg-blue-100 px-2.5 py-1 rounded-lg transition-all">เปิดอ่าน →</span>' +
+                    '</button>'
+                );
+            }
+            html.push('</div>');
+
+            var footerText = allMatches.length > _mainSearchMaxDropdownItems
+                ? 'ดูผลลัพธ์ทั้งหมด (' + allMatches.length + ' รายการ) ในหน้านี้'
+                : 'แสดงผลลัพธ์ทั้งหมดในหน้าหลัก (Enter)';
+            html.push(
+                '<button type="button" onclick="viewAllMainSearchResults()" ' +
+                        'class="w-full px-4 py-2.5 bg-gray-50 hover:bg-blue-50 border-t border-gray-200 text-center text-xs sm:text-sm font-extrabold text-blue-700 transition-colors cursor-pointer">' +
+                    '📋 ' + footerText +
+                '</button>'
+            );
+
+            dropdown.innerHTML = html.join('');
+            dropdown.classList.remove('hidden');
+            if (inputEl) inputEl.setAttribute('aria-expanded', 'true');
+        }
+
+        function updateMainSearchActiveOption(index) {
+            _mainSearchActiveIndex = index;
+            var options = document.querySelectorAll('#mainSearchDropdown .main-search-option');
+            for (var i = 0; i < options.length; i++) {
+                var isActive = (i === index);
+                options[i].setAttribute('aria-selected', isActive ? 'true' : 'false');
+                if (isActive) {
+                    options[i].classList.add('bg-blue-50', 'ring-1', 'ring-inset', 'ring-blue-200');
+                } else {
+                    options[i].classList.remove('bg-blue-50', 'ring-1', 'ring-inset', 'ring-blue-200');
+                }
+            }
+        }
+
+        function selectMainSearchItem(index) {
+            var item = _mainSearchDropdownItems[index];
+            if (!item) return;
+            hideMainSearchDropdown();
+            openContentViewer(item.id);
+        }
+
+        function viewAllMainSearchResults() {
+            hideMainSearchDropdown();
+            clearTimeout(_searchContentDebounceTimer);
+            searchContent();
+            var topSec = document.getElementById('topicsSection');
+            if (topSec && !topSec.classList.contains('hidden')) {
+                topSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        }
+
+        function onMainSearchFocus() {
+            var inputEl = document.getElementById('searchInput');
+            var val = inputEl ? inputEl.value.trim() : "";
+            if (val.length > 0) {
+                renderMainSearchDropdown(val);
+            }
+        }
+
+        function handleMainSearchKeydown(event) {
+            var dropdown = document.getElementById('mainSearchDropdown');
+            var isDropdownOpen = dropdown && !dropdown.classList.contains('hidden') && _mainSearchDropdownItems.length > 0;
+
+            if (event.key === 'ArrowDown') {
+                if (!isDropdownOpen) {
+                    onMainSearchFocus();
+                    return;
+                }
+                event.preventDefault();
+                var nextIdx = (_mainSearchActiveIndex + 1) % _mainSearchDropdownItems.length;
+                updateMainSearchActiveOption(nextIdx);
+                var nextEl = dropdown.querySelector('[data-search-idx="' + nextIdx + '"]');
+                if (nextEl) nextEl.scrollIntoView({ block: 'nearest' });
+            } else if (event.key === 'ArrowUp') {
+                if (!isDropdownOpen) return;
+                event.preventDefault();
+                var prevIdx = _mainSearchActiveIndex <= 0 ? (_mainSearchDropdownItems.length - 1) : (_mainSearchActiveIndex - 1);
+                updateMainSearchActiveOption(prevIdx);
+                var prevEl = dropdown.querySelector('[data-search-idx="' + prevIdx + '"]');
+                if (prevEl) prevEl.scrollIntoView({ block: 'nearest' });
+            } else if (event.key === 'Enter') {
+                if (isDropdownOpen && _mainSearchActiveIndex >= 0 && _mainSearchActiveIndex < _mainSearchDropdownItems.length) {
+                    event.preventDefault();
+                    selectMainSearchItem(_mainSearchActiveIndex);
+                } else {
+                    hideMainSearchDropdown();
+                    clearTimeout(_searchContentDebounceTimer);
+                    searchContent();
+                }
+            } else if (event.key === 'Escape') {
+                hideMainSearchDropdown();
+            }
+        }
+
+        // ปิด Dropdown อัตโนมัติเมื่อคลิกนอกพื้นที่ช่องค้นหา
+        document.addEventListener('click', function(event) {
+            var container = document.getElementById('mainSearchContainer');
+            if (container && !container.contains(event.target)) {
+                hideMainSearchDropdown();
+            }
+        });
+
         function debounceSearchContent() {
             var inputEl = document.getElementById('searchInput');
             var clearBtn = document.getElementById('mainSearchClearBtn');
@@ -8831,6 +9127,9 @@ function openAudienceFolder(aud) {
             if (indicator && val.length > 0) {
                 indicator.classList.remove('hidden');
             }
+
+            // แสดง Dropdown รายชื่อทันทีขณะพิมพ์เพื่อความรวดเร็ว
+            renderMainSearchDropdown(val);
             
             clearTimeout(_searchContentDebounceTimer);
             _searchContentDebounceTimer = setTimeout(function() {
@@ -8846,6 +9145,7 @@ function openAudienceFolder(aud) {
             if (clearBtn) clearBtn.classList.add('hidden');
             var indicator = document.getElementById('searchStatusIndicator');
             if (indicator) indicator.classList.add('hidden');
+            hideMainSearchDropdown();
             clearTimeout(_searchContentDebounceTimer);
             searchContent();
             if (input) input.focus();
